@@ -14,7 +14,7 @@ dotnet user-secrets set "SemanticRouter:Connectors:openai:ApiKey" "<key>"
 
 - [Choosing tiers, capabilities and costs](#choosing-tiers-capabilities-and-costs)
 - [Model lineups: several models per provider](#model-lineups-several-models-per-provider)
-- Local: [LM Studio](#lm-studio) · [Ollama](#ollama) · [vLLM / llama.cpp / others](#vllm-llamacpp-and-other-openai-compatible-servers)
+- Local: [LM Studio](#lm-studio) · [Ollama](#ollama) · [Magnitude](#magnitude) · [vLLM / llama.cpp / others](#vllm-llamacpp-and-other-openai-compatible-servers)
 - Subscription CLIs: [Claude Code](#claude-code-cli) · [GitHub Copilot CLI](#github-copilot-cli) · [OpenAI Codex CLI](#openai-codex-cli) · [Any other CLI](#any-other-cli)
 - APIs: [OpenAI](#openai-api) · [OpenAI Responses](#openai-responses-api) · [Anthropic](#anthropic-api) · [Google Gemini](#google-gemini-api) · [Azure OpenAI](#azure-openai) · [OpenRouter](#openrouter)
 - [Tool calling and agentic clients](#tool-calling-and-agentic-clients)
@@ -120,6 +120,7 @@ Local servers differ in whether a model has to be loaded before it can answer. D
 | LM Studio, just-in-time loading **on** | **On demand**: `/v1/models` lists every downloaded model, and a request for one that is not loaded loads it. The request waits for the load, and LM Studio may unload another model to make room. | Suggests every model; those not loaded get `Priority` 1, so loaded models win ties. |
 | LM Studio, just-in-time loading **off** | **Loaded only**: only loaded models are listed and answer. | Suggests models that are not loaded as **disabled**. `doctor` fails a catalog model that is downloaded but not loaded and says to `lms load` it or turn just-in-time loading on. |
 | Ollama | **On demand**, always: a model loads on its first request and unloads after its keep-alive time (5 minutes by default). `OLLAMA_MAX_LOADED_MODELS` limits how many stay loaded. | As LM Studio with just-in-time loading on. Ollama's cloud models (`…-cloud`) run on ollama.com, so they are never suggested as local, and `init` leaves them out. |
+| Magnitude | **On demand**: a request for a model loads it, and Magnitude unloads a model after an hour without requests or when memory runs short. Its API does not say which models are loaded. | As vLLM and llama.cpp, below: suggests what is listed, marked local but not ticked. Loaded models do not win ties, since the router cannot tell them apart. |
 | vLLM, llama.cpp, other servers | Unknown: the server serves what it lists. | Suggests what is listed, marked local but not ticked: a server on a local address can still be a proxy (LiteLLM, a gateway) that sends prompts to a cloud API, and `IsLocal` is what keeps `LocalOnly` prompts on your machine. |
 
 The first request to a cold model can take long enough to hit the connector's `Timeout`; raise it (LM Studio's default in `init` is 2 minutes) if large models time out while loading. `semantic-router doctor` also warns when a model's `ContextWindow` is larger than the context it is loaded with, since requests between the two would be sent to it and fail.
@@ -162,6 +163,34 @@ Without the token, LM Studio answers `401`. The router reports that as "the serv
 ```
 
 Pull the models first: `ollama pull llama3.2 && ollama pull nomic-embed-text`.
+
+## Magnitude
+
+[Magnitude](https://magnitude.dev) runs GGUF models on one machine, spreading a model across GPU memory, system RAM and the SSD, so models larger than the GPU's memory can run. It serves an OpenAI-compatible API on port `10100` under `/inference/v1`, while the desktop app or `magnitude serve` is running. Use the `OpenAICompatible` connector with that path:
+
+```jsonc
+"Connectors": {
+  "magnitude": {
+    "Type": "OpenAICompatible", "BaseAddress": "http://127.0.0.1:10100",
+    "RequestPath": "/inference/v1/chat/completions", "Timeout": "00:02:00", "MaxConcurrency": 1
+  }
+},
+"Models": [
+  { "Name": "magnitude-qwen", "Connector": "magnitude", "Model": "<id from /inference/v1/models>", "Tier": 2,
+    "IsLocal": true, "ContextWindow": 29491 }   // 90% of a 32K window, see Context below
+]
+```
+
+- **Model ids.** Copy them from `curl http://127.0.0.1:10100/inference/v1/models`: Magnitude accepts only the exact `id`, not the display name. **Discover models** finds the list there on its own, because the router asks for `models` beside the request path.
+- **Not the Anthropic connector.** Magnitude also serves Anthropic Messages under `/inference/anthropic`, but it lists models only under `/inference/v1`. Through an `Anthropic` connector, discovery would look for them at `/inference/anthropic/v1/models` and find nothing.
+- **Load state.** A request loads the model it names; see [Loading models on demand](#loading-models-on-demand). Magnitude does not report which models are loaded, so the router cannot prefer a loaded one and two Magnitude models used in turn may swap in and out. Keep one or two in the catalog, load them with `magnitude models load <id>`, and keep the generous `Timeout` for the first, cold request.
+- **Context.** Magnitude's API does not report it. Read the model's context window from `magnitude models show <id>`, and set `ContextWindow` to 90% of it: Magnitude compacts the conversation at that point by default (`contextLimits.softCapRatio` in its configuration).
+- **IsLocal.** Not ticked by discovery. Magnitude's `providers` setting can expose OpenAI-compatible cloud endpoints beside the local models, through the same port, so set `IsLocal` only on models that run on your machine.
+- **Tools.** Magnitude's documentation says features depend on the model. Declare `tools` in `Capabilities` only after the model has answered a request that carries `tools` with a tool call.
+- **Speed.** A model larger than the GPU's memory is read partly from RAM and the SSD, and one over 35B is discovered by size as tier 3. With `CheapestCapable` a free local model wins every prompt it qualifies for, so the hardest prompts would go to it before a subscription. If its first token comes too late for you, set its `Tier` lower or use `Selection:Strategy` `Balanced`, which weighs measured time to first byte.
+- **Parallel requests.** Magnitude's documentation does not say how many it runs at once; start with `MaxConcurrency` 1 and raise it if the machine keeps up.
+- **Authentication.** None on the same machine. With network access turned on, Magnitude requires its API key by default; set it as the connector's `ApiKey` (sent as `Authorization: Bearer`), from user-secrets or an environment variable as for [LM Studio](#lm-studio).
+- **Embeddings.** Magnitude's API lists no embeddings endpoint. Keep the router's built-in embeddings, or another provider's.
 
 ## vLLM, llama.cpp and other OpenAI-compatible servers
 
